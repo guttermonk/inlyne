@@ -42,6 +42,25 @@
           
           # Additional dependencies that might be needed
           openssl
+
+          # oniguruma reaches us through syntect's regex engine (onig -> onig_sys),
+          # which builds C.
+          #
+          # Not optional, and not our choice: cargoUseSystemLibs() in nixpkgs'
+          # pkgs/build-support/rust/hooks/cargo-setup-hook.sh exports
+          # RUSTONIG_SYSTEM_LIBONIG=1 for every buildRustPackage, unconditionally
+          # through preConfigureHooks. That switches onig_sys from vendoring its
+          # own copy to pkg-config probing for "oniguruma", and there is no
+          # fallback if the probe fails -- the build script aborts. The hook had
+          # no such line before 2026-11, which is why this built fine until the
+          # nixpkgs pin crossed that change.
+          #
+          # Being in buildInputs rather than nativeBuildInputs is what matters:
+          # nixpkgs' pkg-config wrapper builds PKG_CONFIG_PATH from buildInputs
+          # only, so in the other list the .pc file would be present on disk and
+          # still invisible to the probe.
+          oniguruma
+
           pkg-config
           cmake
           python3
