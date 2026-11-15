@@ -101,6 +101,84 @@ pub enum Element {
     Section(Section),
 }
 
+/// Where a searchable [`TextBox`] sits, so a match found in it can be put back
+/// on screen.
+pub enum TextBoxSite<'a> {
+    /// Positioned directly in the document, so its own `bounds` locate it.
+    Positioned(&'a Positioned<Element>),
+    /// A table cell. The table element carries the origin, but the cell's
+    /// offset inside it only exists in a freshly computed [`Table::layout`].
+    TableCell {
+        table: &'a Table,
+        table_element: &'a Positioned<Element>,
+        row: usize,
+        column: usize,
+    },
+}
+
+/// Visits every text box the search can match, in the order that defines a
+/// match's element index.
+///
+/// Running the search, drawing the highlights and scrolling to a match all have
+/// to agree on this order. A match is stored as `(element index, line, byte)`,
+/// so a walk that counts even one text box differently resolves that index to a
+/// different box, and the view scrolls to somewhere the highlight isn't. These
+/// used to be three separate hand-written walks, and they disagreed: the one in
+/// `jump_to_current_match` stopped advancing its counter at the cell it matched
+/// inside a table, which left every in-table match pointing at whatever element
+/// happened to follow the table.
+pub fn walk_searchable_text_boxes<'a>(
+    elements: &'a [Positioned<Element>],
+    mut visit: impl FnMut(usize, &'a TextBox, TextBoxSite<'a>),
+) {
+    fn walk<'a>(
+        elements: &'a [Positioned<Element>],
+        index: &mut usize,
+        visit: &mut impl FnMut(usize, &'a TextBox, TextBoxSite<'a>),
+    ) {
+        for element in elements {
+            match &element.inner {
+                Element::TextBox(text_box) => {
+                    visit(*index, text_box, TextBoxSite::Positioned(element));
+                    *index += 1;
+                }
+                Element::Section(section) => {
+                    // A collapsed `<details>` keeps its children positioned but
+                    // nothing draws them, so matching inside one produced a
+                    // match that could be stepped onto and never seen -- the
+                    // counter advanced while the page sat still.
+                    if *section.hidden.borrow() {
+                        continue;
+                    }
+                    walk(&section.elements, index, visit);
+                }
+                Element::Table(table) => {
+                    for (row_idx, row) in table.rows.iter().enumerate() {
+                        for (col_idx, text_box) in row.iter().enumerate() {
+                            visit(
+                                *index,
+                                text_box,
+                                TextBoxSite::TableCell {
+                                    table,
+                                    table_element: element,
+                                    row: row_idx,
+                                    column: col_idx,
+                                },
+                            );
+                            *index += 1;
+                        }
+                    }
+                }
+                Element::Row(row) => walk(&row.elements, index, visit),
+                _ => {}
+            }
+        }
+    }
+
+    let mut index = 0;
+    walk(elements, &mut index, &mut visit);
+}
+
 impl From<Section> for Element {
     fn from(section: Section) -> Self {
         Element::Section(section)
@@ -977,6 +1055,12 @@ impl Inlyne {
 
     fn load_file(&mut self, contents: String) {
         self.current_file_content = contents.clone();
+        // Every match is an index into the element list being thrown away here.
+        // Left in place they kept resolving against the rebuilt document, so
+        // stepping after the file changed on disk jumped to whatever now
+        // happened to sit at that index. The query is re-run once the new
+        // elements have been positioned.
+        self.clear_search_matches();
         self.element_queue.lock().clear();
         self.elements.clear();
         self.renderer.positioner.reserved_height = self.opts.element_padding * self.renderer.hidpi_scale;
@@ -1259,44 +1343,14 @@ impl Inlyne {
             &self.elements
         };
 
-        // Search through all elements recursively
-        let mut elem_count = 0;
-        for (_pos_idx, positioned_element) in searched_elements.iter().enumerate() {
-            match &positioned_element.inner {
-                Element::TextBox(text_box) => {
-                    search_in_buffer(elem_count, text_box, Some(&self.renderer), &mut temp_matches);
-                    elem_count += 1;
-                }
-                Element::Section(section) => {
-                    for sub_element in section.elements.iter() {
-                        if let Element::TextBox(text_box) = &sub_element.inner {
-                            search_in_buffer(elem_count, text_box, Some(&self.renderer), &mut temp_matches);
-                            elem_count += 1;
-                        }
-                    }
-                }
-                Element::Table(table) => {
-                    // Search through table rows and cells
-                    for row in &table.rows {
-                        for text_box in row {
-                            search_in_buffer(elem_count, text_box, Some(&self.renderer), &mut temp_matches);
-                            elem_count += 1;
-                        }
-                    }
-                }
-                Element::Row(row) => {
-                    // Handle standalone rows (shouldn't normally happen, but just in case)
-                    for cell_element in &row.elements {
-                        if let Element::TextBox(text_box) = &cell_element.inner {
-                            search_in_buffer(elem_count, text_box, Some(&self.renderer), &mut temp_matches);
-                            elem_count += 1;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        
+        // The walk is shared with the highlight pass and with
+        // `jump_to_current_match`, so an element index always means the same
+        // text box to all three.
+        let renderer = &self.renderer;
+        walk_searchable_text_boxes(searched_elements, |elem_idx, text_box, _site| {
+            search_in_buffer(elem_idx, text_box, Some(renderer), &mut temp_matches);
+        });
+
         // Move results to search_matches
         self.search_matches = temp_matches;
         
@@ -1332,10 +1386,12 @@ impl Inlyne {
         };
         
         self.jump_to_current_match();
-        // Update display with current match
-        let nav_indicator = if self.search_navigating { " [NAV]" } else { "" };
-        self.search_display_text = format!("{} ({}/{}){}", 
-            self.search_query, self.current_match.unwrap_or(0) + 1, self.search_matches.len(), nav_indicator);
+        self.search_display_text = format!(
+            "{} ({}/{})",
+            self.search_query,
+            self.current_match.unwrap_or(0) + 1,
+            self.search_matches.len()
+        );
         // Update window title
         self.window.set_title(&format!("[SEARCH] {}", self.search_display_text));
         self.window.request_redraw();
@@ -1353,105 +1409,66 @@ impl Inlyne {
         };
         
         self.jump_to_current_match();
-        // Update display with current match
-        let nav_indicator = if self.search_navigating { " [NAV]" } else { "" };
-        self.search_display_text = format!("{} ({}/{}){}", 
-            self.search_query, self.current_match.unwrap_or(0) + 1, self.search_matches.len(), nav_indicator);
+        self.search_display_text = format!(
+            "{} ({}/{})",
+            self.search_query,
+            self.current_match.unwrap_or(0) + 1,
+            self.search_matches.len()
+        );
         // Update window title
         self.window.set_title(&format!("[SEARCH] {}", self.search_display_text));
         self.window.request_redraw();
     }
 
+    /// Scrolls the current match into view.
+    ///
+    /// The position comes from the renderer, which resolves it through the same
+    /// layout runs that paint the highlight, so the view and the highlight
+    /// always land on the same line. Earlier this walked the elements itself
+    /// and scrolled to the containing element's bounds, which went wrong in two
+    /// ways: a match inside a table resolved to whatever element followed the
+    /// table, and a match low down in a long element was left off screen.
     fn jump_to_current_match(&mut self) {
-        if let Some(current) = self.current_match {
-            if let Some(&(elem_idx, _, _)) = self.search_matches.get(current) {
-                // Find the element using the same indexing as search -- which
-                // means walking the same list `perform_search` walked, or the
-                // index would refer to a different element entirely.
-                let searched_elements: &[Positioned<Element>] = if self.help_visible {
-                    &self.help_elements
-                } else {
-                    &self.elements
-                };
+        let Some(current) = self.current_match else {
+            return;
+        };
 
-                let mut current_idx = 0;
-                let mut target_element = None;
+        // The help screen renders its own element list in place of the
+        // document, and that is the list the search indexed.
+        let elements: &[Positioned<Element>] = if self.help_visible {
+            &self.help_elements
+        } else {
+            &self.elements
+        };
 
-                for positioned_element in searched_elements {
-                    match &positioned_element.inner {
-                        Element::TextBox(_) => {
-                            if current_idx == elem_idx {
-                                target_element = Some(positioned_element);
-                                break;
-                            }
-                            current_idx += 1;
-                        }
-                        Element::Section(section) => {
-                            for sub_element in &section.elements {
-                                if let Element::TextBox(_) = &sub_element.inner {
-                                    if current_idx == elem_idx {
-                                        target_element = Some(sub_element);
-                                        break;
-                                    }
-                                    current_idx += 1;
-                                }
-                            }
-                            if target_element.is_some() {
-                                break;
-                            }
-                        }
-                        Element::Table(table) => {
-                            // Search through table cells
-                            for row in &table.rows {
-                                for _text_box in row {
-                                    if current_idx == elem_idx {
-                                        // Can't return the TextBox directly since it's not a Positioned<Element>
-                                        // This is a limitation - table cells can't be jumped to directly
-                                        // TODO: Fix this by storing table cell positions separately
-                                        break;
-                                    }
-                                    current_idx += 1;
-                                }
-                            }
-                        }
-                        Element::Row(row) => {
-                            for cell in &row.elements {
-                                if let Element::TextBox(_) = &cell.inner {
-                                    if current_idx == elem_idx {
-                                        target_element = Some(cell);
-                                        break;
-                                    }
-                                    current_idx += 1;
-                                }
-                            }
-                            if target_element.is_some() {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                
-                if let Some(element) = target_element {
-                    if let Some(bounds) = &element.bounds {
-                        // Scroll to make the match visible, keeping it centered if possible
-                        let screen_height = self.renderer.config.height as f32;
-                        let element_y = bounds.pos.1;
-                        let element_height = bounds.size.1;
-                        
-                        // Try to center the match in the viewport
-                        let ideal_scroll = element_y - (screen_height / 2.0) + (element_height / 2.0);
-                        
-                        // But ensure we don't scroll past the bounds
-                        let min_scroll = element_y - screen_height + element_height + 50.0; // Keep 50px margin at bottom
-                        let max_scroll = element_y - 50.0; // Keep 50px margin at top
-                        
-                        let new_scroll = ideal_scroll.max(min_scroll).min(max_scroll).max(0.0);
-                        self.renderer.set_scroll_y(new_scroll);
-                    }
-                }
-            }
+        let Some((match_top, match_height)) = self.renderer.locate_match(
+            elements,
+            &self.search_matches,
+            current,
+            &self.search_query,
+        ) else {
+            return;
+        };
+
+        // The status bar paints over the bottom of the page, so the usable
+        // viewport stops above it; without this a match could be centred onto
+        // the one strip of the window it is hidden behind.
+        let viewport = (self.renderer.screen_height() - self.renderer.status_bar_height()).max(1.0);
+
+        let scroll_y = self.renderer.scroll_y;
+        let visible_top = match_top - scroll_y;
+        let visible_bottom = visible_top + match_height;
+
+        // Leave the view alone when the match is already comfortably on screen,
+        // so stepping between two matches in the same paragraph does not jerk
+        // the page around.
+        let margin = (viewport * 0.1).min(match_height * 3.0);
+        if visible_top >= margin && visible_bottom <= viewport - margin {
+            return;
         }
+
+        let centered = match_top - (viewport / 2.0) + (match_height / 2.0);
+        self.renderer.set_scroll_y(centered.max(0.0));
     }
 
 
@@ -1517,6 +1534,13 @@ impl Inlyne {
                             &mut self.renderer,
                             &mut self.elements,
                         );
+                        // Elements arrive in batches, so an active query has to
+                        // be re-run as they land -- otherwise a reloaded file
+                        // leaves the search showing counts for a document that
+                        // no longer exists.
+                        if self.search_active && !self.search_query.is_empty() {
+                            self.perform_search();
+                        }
                         self.window.request_redraw()
                     }
                 },
@@ -2167,6 +2191,19 @@ impl Inlyne {
                         } else {
                             self.renderer.reposition(&mut self.elements).unwrap();
                         }
+                        // Expanding or collapsing a `<details>` changes which
+                        // text boxes are searchable, and therefore what every
+                        // stored match index refers to. Re-running the query
+                        // keeps the matches pointing at the text they were
+                        // found in; without it the counter kept counting
+                        // matches that had just moved or disappeared.
+                        if self.search_active && !self.search_query.is_empty() {
+                            let previous = self.current_match;
+                            self.perform_search();
+                            self.current_match = previous
+                                .filter(|_| !self.search_matches.is_empty())
+                                .map(|idx| idx.min(self.search_matches.len() - 1));
+                        }
                         self.window.request_redraw();
                         self.need_repositioning = false;
                     }
@@ -2807,5 +2844,136 @@ mod tighten_tables_tests {
         ];
         Inlyne::tighten_tables_under_headings(&mut elements);
         assert_eq!(describe(&elements), ["h:Outer", "spacer", "h:Inner", "table"]);
+    }
+}
+
+#[cfg(test)]
+mod search_walk_tests {
+    use super::*;
+
+    fn text_box(content: &str) -> TextBox {
+        TextBox::new(vec![Text::new(content.to_owned(), 1.0, [0.; 4])], 1.0)
+    }
+
+    /// `(index, text)` for every text box the search can reach, in order.
+    fn visited(elements: &[Positioned<Element>]) -> Vec<(usize, String)> {
+        let mut seen = Vec::new();
+        walk_searchable_text_boxes(elements, |idx, text_box, _site| {
+            let content: String = text_box.texts.iter().map(|t| t.text.as_str()).collect();
+            seen.push((idx, content));
+        });
+        seen
+    }
+
+    fn two_by_two_table() -> Table {
+        let mut table = Table::new();
+        table.push_row(vec![text_box("r0c0"), text_box("r0c1")]);
+        table.push_row(vec![text_box("r1c0"), text_box("r1c1")]);
+        table
+    }
+
+    /// The jump used to stop advancing its counter at the cell it matched, so
+    /// everything after a table answered to an index that was already taken.
+    #[test]
+    fn a_table_advances_the_index_past_every_cell() {
+        let elements = vec![
+            Positioned::new(text_box("before")),
+            Positioned::new(two_by_two_table()),
+            Positioned::new(text_box("after")),
+        ];
+
+        assert_eq!(
+            visited(&elements),
+            [
+                (0, "before".to_owned()),
+                (1, "r0c0".to_owned()),
+                (2, "r0c1".to_owned()),
+                (3, "r1c0".to_owned()),
+                (4, "r1c1".to_owned()),
+                (5, "after".to_owned()),
+            ]
+        );
+    }
+
+    /// A match in a table has to name the cell it is in, since that is the only
+    /// thing that can be measured back to a position on screen.
+    #[test]
+    fn a_table_cell_reports_its_own_row_and_column() {
+        let elements = vec![
+            Positioned::new(text_box("before")),
+            Positioned::new(two_by_two_table()),
+        ];
+
+        let mut site = None;
+        walk_searchable_text_boxes(&elements, |idx, _, found| {
+            if idx == 3 {
+                if let TextBoxSite::TableCell { row, column, .. } = found {
+                    site = Some((row, column));
+                }
+            }
+        });
+
+        assert_eq!(site, Some((1, 0)));
+    }
+
+    /// A collapsed `<details>` keeps its children positioned but draws none of
+    /// them, so matching inside one produced a match that could be stepped onto
+    /// and never seen.
+    #[test]
+    fn a_collapsed_section_is_not_searchable() {
+        let mut section = Section::bare(1.0);
+        section.elements.push(Positioned::new(text_box("folded")));
+        *section.hidden.borrow_mut() = true;
+
+        let elements = vec![
+            Positioned::new(section),
+            Positioned::new(text_box("visible")),
+        ];
+
+        assert_eq!(visited(&elements), [(0, "visible".to_owned())]);
+    }
+
+    #[test]
+    fn an_expanded_section_is_searched_in_place() {
+        let mut section = Section::bare(1.0);
+        section.elements.push(Positioned::new(text_box("inside")));
+
+        let elements = vec![
+            Positioned::new(section),
+            Positioned::new(text_box("after")),
+        ];
+
+        assert_eq!(
+            visited(&elements),
+            [(0, "inside".to_owned()), (1, "after".to_owned())]
+        );
+    }
+
+    /// Nested structure used to be dropped entirely: a table inside a section
+    /// was neither searched nor counted, so nothing in it could be found.
+    #[test]
+    fn nested_structure_is_reached() {
+        let mut inner = Section::bare(1.0);
+        inner.elements.push(Positioned::new(text_box("deep")));
+        inner.elements.push(Positioned::new(two_by_two_table()));
+
+        let mut outer = Section::bare(1.0);
+        outer.elements.push(Positioned::new(text_box("shallow")));
+        outer.elements.push(Positioned::new(inner));
+
+        let elements = vec![Positioned::new(outer), Positioned::new(text_box("last"))];
+
+        assert_eq!(
+            visited(&elements),
+            [
+                (0, "shallow".to_owned()),
+                (1, "deep".to_owned()),
+                (2, "r0c0".to_owned()),
+                (3, "r0c1".to_owned()),
+                (4, "r1c0".to_owned()),
+                (5, "r1c1".to_owned()),
+                (6, "last".to_owned()),
+            ]
+        );
     }
 }

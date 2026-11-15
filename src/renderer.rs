@@ -9,10 +9,10 @@ use crate::metrics::{histogram, HistTag};
 use crate::opts::FontOptions;
 use crate::positioner::{Positioned, Positioner, DEFAULT_PADDING};
 use crate::selection::Selection;
-use crate::table::TABLE_ROW_GAP;
+use crate::table::{Table, TABLE_ROW_GAP};
 use crate::text::{CachedTextArea, TextBox, TextCache, TextSystem};
 use crate::utils::{Point, Rect, Size};
-use crate::Element;
+use crate::{walk_searchable_text_boxes, Element, TextBoxSite};
 
 use anyhow::{Context, Ok};
 use bytemuck::{Pod, Zeroable};
@@ -242,6 +242,26 @@ impl Renderer {
         self.theme.scrollbar_width as f32
     }
 
+    /// The bounds `render_elements` lays a plain text box out against.
+    ///
+    /// Width is what makes the text wrap, so reading the buffer back under
+    /// different bounds yields a different set of visual lines: a highlight --
+    /// or a scroll target -- taken from it sits on the wrong line as soon as
+    /// the paragraph wraps at all. Infinite width was being used here, which
+    /// never wraps, so every wrapped line drifted further up the page. This has
+    /// to stay in step with `render_elements`.
+    ///
+    /// `pos` is the position after the checkbox indent, matching the order
+    /// `render_elements` applies it in.
+    fn text_box_render_bounds(&self, pos: Point) -> Size {
+        let screen_size = self.screen_size();
+        let centering = (screen_size.0 - self.page_width).max(0.) / 2.;
+        (
+            (screen_size.0 - pos.0 - self.positioner.page_margin - centering).max(0.),
+            f32::INFINITY,
+        )
+    }
+
     fn calculate_highlight_rectangles(
         &mut self,
         text_box: &TextBox,
@@ -251,7 +271,6 @@ impl Renderer {
         elem_idx: usize,
         current_match: Option<usize>,
         actual_bounds: Option<Size>,
-        apply_scroll: bool,
     ) -> Vec<(Rect, [f32; 4])> {
         use unicode_normalization::UnicodeNormalization;
         
@@ -275,9 +294,9 @@ impl Renderer {
             adjusted_pos.0 += box_size * 1.5;
         }
         
-        // Get the buffer for this TextBox from the cache
-        // Use actual bounds if provided (for table cells), otherwise use infinite bounds
-        let bounds = actual_bounds.unwrap_or((f32::INFINITY, f32::INFINITY));
+        // Table cells carry their own bounds; everything else has to be read
+        // back at the width it is rendered at.
+        let bounds = actual_bounds.unwrap_or_else(|| self.text_box_render_bounds(adjusted_pos));
         let key = text_box.key(bounds, self.zoom);
         
         let mut cache = self.text_system.text_cache.lock();
@@ -292,13 +311,9 @@ impl Renderer {
         let query_normalized = search_query.nfc().collect::<String>();
         let query_lower = query_normalized.to_lowercase();
         
-        // Apply scroll offset only if requested (not for table cells which
-        // handle it separately).
-        let y_origin = if apply_scroll {
-            adjusted_pos.1 - self.scroll_y
-        } else {
-            adjusted_pos.1
-        };
+        // Callers hand in document-space positions, including table cells, so
+        // the scroll offset comes off exactly here and exactly once.
+        let y_origin = adjusted_pos.1 - self.scroll_y;
 
         for layout_run in buffer.layout_runs() {
             // `LayoutRun::text` is the whole *logical* line, and glyph
@@ -372,120 +387,141 @@ impl Renderer {
         highlight_rects
     }
 
-    fn draw_search_highlights_with_tables(
+    /// Origin of a table cell in document space, plus the bounds it was laid
+    /// out against. Both are needed to read the cell's text buffer back, and
+    /// the offset only exists in a freshly computed layout.
+    fn table_cell_geometry(
+        &mut self,
+        table: &Table,
+        table_pos: Point,
+        row: usize,
+        column: usize,
+    ) -> Option<(Point, Size)> {
+        let screen_size = self.screen_size();
+        let centering = (screen_size.0 - self.page_width).max(0.) / 2.;
+        let layout_bounds = (
+            (screen_size.0 - table_pos.0 - self.positioner.page_margin - centering).max(0.),
+            f32::INFINITY,
+        );
+        let layout = table
+            .layout(
+                &mut self.text_system,
+                &mut self.positioner.taffy,
+                layout_bounds,
+                self.zoom,
+            )
+            .ok()?;
+        let node = layout.rows.get(row)?.get(column)?;
+        Some((
+            (table_pos.0 + node.location.x, table_pos.1 + node.location.y),
+            // `f32::MAX` for the height, not the cell's own height, because
+            // that is what `render_elements` lays the cell out against -- a
+            // different height is a different cache key and so a second,
+            // separately shaped copy of the same text.
+            (node.size.width, f32::MAX),
+        ))
+    }
+
+    /// Document-space vertical span (`top`, `height`) of one search match.
+    ///
+    /// Resolved through the same layout runs `calculate_highlight_rectangles`
+    /// draws from, so the place the view scrolls to and the place the highlight
+    /// is painted cannot drift apart. Scrolling used to be derived from the
+    /// containing element's bounds alone, which put a match near the bottom of
+    /// a long paragraph or code block off screen even though the counter said
+    /// it was current.
+    pub fn locate_match(
         &mut self,
         elements: &[Positioned<Element>],
         search_matches: &[(usize, usize, usize)],
-        current_match: Option<usize>,
+        match_idx: usize,
         search_query: &str,
-    ) -> anyhow::Result<()> {
-        // First draw regular highlights
-        self.draw_search_highlights(elements, search_matches, current_match, search_query)?;
-        
-        // Then handle table highlights separately since they need layout information
-        let mut elem_idx = 0;
-        let screen_size = self.screen_size();
-        let centering = (screen_size.0 - self.page_width).max(0.) / 2.;
-        
-        // This walk must count element indices exactly as `perform_search`
-        // does, or a table's matches get attributed to the wrong cells. Two
-        // things used to break that: `Element::Row` was not counted at all
-        // (so any bullet list ahead of a table shifted every index), and the
-        // whole match was gated on `element.bounds`, which the search does not
-        // require. Both are handled below; only the drawing needs bounds.
-        for element in elements.iter() {
-            match &element.inner {
-                Element::TextBox(_) => {
-                    elem_idx += 1;
+    ) -> Option<(f32, f32)> {
+        use unicode_normalization::UnicodeNormalization;
+
+        let &(elem_idx, match_line, match_byte) = search_matches.get(match_idx)?;
+
+        // Resolve the site under the walk's borrow first; measuring it needs
+        // `&mut self`, which cannot overlap with iterating `elements`.
+        let mut site = None;
+        walk_searchable_text_boxes(elements, |idx, text_box, found| {
+            if idx == elem_idx && site.is_none() {
+                site = Some((text_box, found));
+            }
+        });
+        let (text_box, site) = site?;
+
+        let (element_pos, cell_bounds) = match site {
+            TextBoxSite::Positioned(element) => (element.bounds.as_ref()?.pos, None),
+            TextBoxSite::TableCell {
+                table,
+                table_element,
+                row,
+                column,
+            } => {
+                let table_pos = table_element.bounds.as_ref()?.pos;
+                let (cell_pos, cell_size) =
+                    self.table_cell_geometry(table, table_pos, row, column)?;
+                (cell_pos, Some(cell_size))
+            }
+        };
+
+        // Same indent `render_elements` and the highlight pass apply, so the
+        // text is read back at the width it was laid out at.
+        let mut adjusted_pos = element_pos;
+        if text_box.is_checkbox.is_some() {
+            let box_size = text_box.font_size * self.hidpi_scale * self.zoom * 0.75;
+            adjusted_pos.0 += box_size * 1.5;
+        }
+        let element_y = adjusted_pos.1;
+
+        let bounds = cell_bounds.unwrap_or_else(|| self.text_box_render_bounds(adjusted_pos));
+        let key = text_box.key(bounds, self.zoom);
+        let mut cache = self.text_system.text_cache.lock();
+        let (_, buffer) = cache.allocate(&mut self.text_system.font_system.lock(), key);
+        let line_height = buffer.metrics().line_height;
+
+        let query_lower = search_query.nfc().collect::<String>().to_lowercase();
+        for layout_run in buffer.layout_runs() {
+            if layout_run.line_i != match_line {
+                continue;
+            }
+            let line_lower = layout_run.text.to_lowercase();
+            let mut search_pos = 0;
+            while let Some(found) = line_lower[search_pos..].find(&query_lower) {
+                let match_start = search_pos + found;
+                let match_end = match_start + query_lower.len();
+                search_pos = match_end;
+
+                if match_start != match_byte {
+                    continue;
                 }
-                Element::Section(section) => {
-                    for sub_element in section.elements.iter() {
-                        if let Element::TextBox(_) = &sub_element.inner {
-                            elem_idx += 1;
-                        }
-                    }
+                // A wrapped logical line spreads over several runs; only the one
+                // actually carrying these glyphs knows the visual position.
+                if layout_run
+                    .glyphs
+                    .iter()
+                    .any(|glyph| glyph.start < match_end && glyph.end > match_start)
+                {
+                    return Some((element_y + layout_run.line_top, line_height));
                 }
-                Element::Row(row) => {
-                    // Counted only to stay in step; their highlights are drawn
-                    // by `draw_search_highlights`.
-                    for cell in &row.elements {
-                        if let Element::TextBox(_) = &cell.inner {
-                            elem_idx += 1;
-                        }
-                    }
-                }
-                Element::Table(table) => {
-                    let cell_count: usize = table.rows.iter().map(|row| row.len()).sum();
-
-                    let Some(bounds) = &element.bounds else {
-                        // Not laid out yet, but the index still has to advance.
-                        elem_idx += cell_count;
-                        continue;
-                    };
-                    let pos = bounds.pos;
-
-                    // Calculate table layout to get cell positions
-                    let layout_bounds = (
-                        (screen_size.0 - pos.0 - self.positioner.page_margin - centering).max(0.),
-                        f32::INFINITY,
-                    );
-
-                    let layout_result = table.layout(
-                        &mut self.text_system,
-                        &mut self.positioner.taffy,
-                        layout_bounds,
-                        self.zoom,
-                    );
-
-                    let std::result::Result::Ok(layout) = layout_result else {
-                        elem_idx += cell_count;
-                        continue;
-                    };
-
-                    // Check each table cell for matches
-                    for (row_idx, node_row) in layout.rows.iter().enumerate() {
-                        if let Some(table_row) = table.rows.get(row_idx) {
-                            for (col_idx, node) in node_row.iter().enumerate() {
-                                if let Some(text_box) = table_row.get(col_idx) {
-                                    // Cell position is in document space, so
-                                    // the scroll offset has to come off here --
-                                    // `apply_scroll: false` below means the
-                                    // helper will not do it.
-                                    let cell_pos = (
-                                        pos.0 + node.location.x,
-                                        pos.1 + node.location.y - self.scroll_y,
-                                    );
-                                    let cell_bounds = Some((node.size.width, node.size.height));
-
-                                    let highlights = self.calculate_highlight_rectangles(
-                                        text_box,
-                                        cell_pos,
-                                        search_query,
-                                        search_matches,
-                                        elem_idx,
-                                        current_match,
-                                        cell_bounds,
-                                        false, // scroll already applied above
-                                    );
-
-                                    // Draw the highlights for this cell
-                                    for (rect, color) in highlights {
-                                        self.draw_rectangle(rect, color)?;
-                                    }
-
-                                    elem_idx += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
         }
 
-        Ok(())
+        // The run could not be pinned down -- fall back to the top of the text
+        // box so stepping still moves the view instead of silently doing
+        // nothing, which is how an unreachable match used to look.
+        Some((element_y, line_height))
     }
 
+    /// Draws every search highlight, for plain text boxes and table cells
+    /// alike.
+    ///
+    /// This used to be two passes over two separately hand-written walks: one
+    /// that drew plain elements and merely counted table cells, and one that
+    /// re-walked to draw those cells. Keeping those counts in step with the
+    /// search's own walk was the whole problem, so all three now share
+    /// `walk_searchable_text_boxes`.
     fn draw_search_highlights(
         &mut self,
         elements: &[Positioned<Element>],
@@ -493,93 +529,62 @@ impl Renderer {
         current_match: Option<usize>,
         search_query: &str,
     ) -> anyhow::Result<()> {
-        let mut elem_idx = 0;
-        
-        // Store all highlight rectangles to draw
-        let mut all_highlights = Vec::new();
-        
-        // Iterate through all elements to calculate highlight positions
-        for element in elements.iter() {
-            match &element.inner {
-                Element::TextBox(text_box) => {
-                    if let Some(bounds) = &element.bounds {
-                        // Calculate accurate highlight positions using buffer layout
-                        let highlights = self.calculate_highlight_rectangles(
-                            text_box,
-                            bounds.pos,
-                            search_query,
-                            search_matches,
-                            elem_idx,
-                            current_match,
-                            None, // Regular text doesn't need specific bounds
-                            true, // Apply scroll offset
-                        );
-                        all_highlights.extend(highlights);
-                    }
-                    elem_idx += 1;
-                }
-                Element::Section(section) => {
-                    // Recursively handle TextBox elements in sections
-                    for sub_element in section.elements.iter() {
-                        if let Element::TextBox(text_box) = &sub_element.inner {
-                            if let Some(bounds) = &sub_element.bounds {
-                                // Calculate accurate highlight positions using buffer layout
-                                let highlights = self.calculate_highlight_rectangles(
-                                    text_box,
-                                    bounds.pos,
-                                    search_query,
-                                    search_matches,
-                                    elem_idx,
-                                    current_match,
-                                    None, // Regular text doesn't need specific bounds
-                                    true, // Apply scroll offset
-                                );
-                                all_highlights.extend(highlights);
-                            }
-                            elem_idx += 1;
-                        }
-                    }
-                }
-                Element::Table(table) => {
-                    // Count TextBox elements in table cells for proper indexing
-                    // Note: We can't highlight within tables yet as we don't have cell bounds here
-                    for row in &table.rows {
-                        for _text_box in row {
-                            elem_idx += 1;
-                        }
-                    }
-                }
-                Element::Row(row) => {
-                    // Handle standalone rows
-                    for cell in &row.elements {
-                        if let Element::TextBox(text_box) = &cell.inner {
-                            if let Some(bounds) = &cell.bounds {
-                                // Calculate accurate highlight positions using buffer layout
-                                let highlights = self.calculate_highlight_rectangles(
-                                    text_box,
-                                    bounds.pos,
-                                    search_query,
-                                    search_matches,
-                                    elem_idx,
-                                    current_match,
-                                    None, // Row elements typically don't need specific bounds
-                                    true, // Apply scroll offset
-                                );
-                                all_highlights.extend(highlights);
-                            }
-                            elem_idx += 1;
-                        }
-                    }
-                }
-                _ => {}
+        // Collect the sites that actually carry matches while the walk holds
+        // `elements`; measuring and drawing them needs `&mut self`.
+        let mut sites = Vec::new();
+        walk_searchable_text_boxes(elements, |elem_idx, text_box, site| {
+            if search_matches.iter().any(|&(idx, _, _)| idx == elem_idx) {
+                sites.push((elem_idx, text_box, site));
             }
+        });
+
+        let mut all_highlights = Vec::new();
+        for (elem_idx, text_box, site) in sites {
+            // Positions stay in document space for both kinds of site, so
+            // `calculate_highlight_rectangles` applies the scroll offset once
+            // and the two cases cannot disagree about who subtracted it.
+            let (pos, cell_bounds) = match site {
+                TextBoxSite::Positioned(element) => {
+                    let Some(bounds) = element.bounds.as_ref() else {
+                        continue;
+                    };
+                    (bounds.pos, None)
+                }
+                TextBoxSite::TableCell {
+                    table,
+                    table_element,
+                    row,
+                    column,
+                } => {
+                    let Some(bounds) = table_element.bounds.as_ref() else {
+                        continue;
+                    };
+                    let table_pos = bounds.pos;
+                    let Some((cell_pos, cell_size)) =
+                        self.table_cell_geometry(table, table_pos, row, column)
+                    else {
+                        continue;
+                    };
+                    (cell_pos, Some(cell_size))
+                }
+            };
+
+            let highlights = self.calculate_highlight_rectangles(
+                text_box,
+                pos,
+                search_query,
+                search_matches,
+                elem_idx,
+                current_match,
+                cell_bounds,
+            );
+            all_highlights.extend(highlights);
         }
-        
-        // Draw all calculated highlights
+
         for (rect, color) in all_highlights {
             self.draw_rectangle(rect, color)?;
         }
-        
+
         Ok(())
     }
 
@@ -1423,7 +1428,7 @@ impl Renderer {
 
         // Draw search highlights with proper query for width estimation
         if search_active && !search_matches.is_empty() {
-            self.draw_search_highlights_with_tables(elements, search_matches, current_match, search_query)?;
+            self.draw_search_highlights(elements, search_matches, current_match, search_query)?;
         }
         
         // Render elements
